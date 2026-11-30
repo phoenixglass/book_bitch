@@ -67,6 +67,19 @@ const STOP_WORDS = new Set([
   'a', 'an', 'the', 'of', 'and', 'or', 'in', 'on', 'to', 'for', 'as', 'with', 'vs', 'versus',
 ]);
 
+/**
+ * Words that pad a label without changing what it's about: "sense of loss" is
+ * loss, "water imagery" is water, "mother-daughter relationship" is
+ * mother/daughter. Only used for the looser matches the author reviews —
+ * never for the silent "same word" key.
+ */
+const FILLER_WORDS = new Set([
+  'theme', 'motif', 'symbol', 'symbolism', 'imagery', 'metaphor', 'sense', 'feeling', 'nature',
+  'idea', 'concept', 'notion', 'question', 'issue', 'aspect', 'element', 'dynamic', 'relationship',
+  'relation', 'at', 'by', 'from', 'into', 'about', 'its', 'their', 'his', 'her', 'my', 'our',
+  'your', 'own', 'being',
+]);
+
 function singular(word: string): string {
   if (word.length > 4 && word.endsWith('ies')) return word.slice(0, -3) + 'y';
   if (/(ss|us|is)$/.test(word)) return word;
@@ -89,6 +102,44 @@ function tokens(value: string): string[] {
   return (content.length > 0 ? content : words).map(singular);
 }
 
+// Suffixes stripped to find a word's root, most specific first. Deliberately
+// conservative — no "-er" (mother → moth), no "-less" (powerless is not
+// powerful), no "-dom" (kingdom is not king) — because a root match is
+// pre-ticked on the merge card. Each entry is [suffix, replacement].
+const SUFFIXES: Array<[string, string]> = [
+  ['iness', 'y'], ['ness', ''], ['ment', ''], ['ship', ''], ['hood', ''], ['ful', ''],
+  ['ization', ''], ['isation', ''], ['ation', ''], ['ition', ''], ['ion', ''],
+  ['ical', ''], ['ial', ''], ['ality', 'al'], ['ity', ''], ['ism', ''], ['ist', ''],
+  ['ance', ''], ['ence', ''], ['ant', ''], ['ent', ''],
+  ['ive', ''], ['ousy', ''], ['ous', ''], ['ated', ''], ['ating', ''], ['ate', ''],
+  ['ing', ''], ['ed', ''], ['al', ''], ['ic', ''], ['ly', ''], ['e', ''],
+];
+const MIN_STEM = 4;
+
+function stripOnce(word: string): string {
+  for (const [suf, rep] of SUFFIXES) {
+    if (!word.endsWith(suf)) continue;
+    const base = word.slice(0, -suf.length);
+    if (base.length < MIN_STEM) continue;
+    let out = base + rep;
+    // trapped → trapp → trap (but keep obsess, fall, buzz)
+    if ((suf === 'ed' || suf === 'ing') && /([^aeiouylsz])\1$/.test(out)) out = out.slice(0, -1);
+    return out;
+  }
+  return word;
+}
+
+/**
+ * Root of a single word, so "betrayal"/"betrayed"/"betraying", "isolation"/
+ * "isolated", "loneliness"/"lonely" and "grief"/"grieving" line up.
+ */
+function stem(word: string): string {
+  if (word.length <= MIN_STEM || /\d/.test(word)) return word;
+  let w = stripOnce(stripOnce(word));
+  if (w.length >= 5 && w.endsWith('v')) w = w.slice(0, -1) + 'f'; // griev → grief, surviv → survif
+  return w;
+}
+
 /**
  * Key under which two values are "the same word, spelled differently":
  * case, punctuation, diacritics, possessives, plurals and filler words
@@ -98,34 +149,58 @@ export function exactKey(value: string): string {
   return tokens(value).join(' ');
 }
 
-/** Like exactKey, but word order is ignored too ("loss and grief" = "grief & loss"). */
-function bagKey(value: string): string {
-  return [...new Set(tokens(value))].sort().join(' ');
-}
-
-function levenshtein(a: string, b: string, max: number): number {
+/** Optimal-string-alignment distance (Levenshtein + adjacent swaps), capped at max + 1. */
+function editDistance(a: string, b: string, max: number): number {
   if (Math.abs(a.length - b.length) > max) return max + 1;
+  let prev2: number[] = [];
   let prev = Array.from({ length: b.length + 1 }, (_, i) => i);
   for (let i = 1; i <= a.length; i++) {
     const cur = [i];
     let rowMin = i;
     for (let j = 1; j <= b.length; j++) {
-      const v = Math.min(prev[j] + 1, cur[j - 1] + 1, prev[j - 1] + (a[i - 1] === b[j - 1] ? 0 : 1));
+      let v = Math.min(prev[j] + 1, cur[j - 1] + 1, prev[j - 1] + (a[i - 1] === b[j - 1] ? 0 : 1));
+      if (i > 1 && j > 1 && a[i - 1] === b[j - 2] && a[i - 2] === b[j - 1]) v = Math.min(v, prev2[j - 2] + 1);
       cur.push(v);
       if (v < rowMin) rowMin = v;
     }
     if (rowMin > max) return max + 1;
+    prev2 = prev;
     prev = cur;
   }
   return prev[b.length];
 }
 
-/** Typo-distance allowed between two keys; short words get none ("fear"/"tear"). */
-function typoAllowance(a: string, b: string): number {
+function isAdjacentSwap(a: string, b: string): boolean {
+  if (a.length !== b.length) return false;
+  const diff: number[] = [];
+  for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) diff.push(i);
+  return diff.length === 2 && diff[1] === diff[0] + 1 && a[diff[0]] === b[diff[1]] && a[diff[1]] === b[diff[0]];
+}
+
+/**
+ * Is one word a probable typo of the other? Words differing in a number never
+ * are ("chapter 1"/"chapter 2"), nor are words with different first letters
+ * ("loyalty"/"royalty"). Short words only count a swapped pair of letters
+ * ("greif"), not a different letter ("trust"/"truth", "anna"/"anne").
+ */
+function wordTypo(a: string, b: string): boolean {
+  if (a === b || /\d/.test(a) || /\d/.test(b) || a[0] !== b[0]) return false;
   const len = Math.min(a.length, b.length);
-  if (len >= 12) return 2;
-  if (len >= 7) return 1;
-  return 0;
+  if (len < 5) return false;
+  if (len < 7) return isAdjacentSwap(a, b);
+  return editDistance(a, b, len >= 10 ? 2 : 1) <= (len >= 10 ? 2 : 1);
+}
+
+/** Same number of words, every differing word a probable typo of its counterpart. */
+function phraseTypo(a: string[], b: string[]): boolean {
+  if (a.length !== b.length) return false;
+  let differs = false;
+  for (let i = 0; i < a.length; i++) {
+    if (a[i] === b[i]) continue;
+    if (!wordTypo(a[i], b[i])) return false;
+    differs = true;
+  }
+  return differs;
 }
 
 // ─── Reading the vocabulary ───────────────────────────────────────────────────
@@ -226,9 +301,17 @@ export function snapListToExisting(values: string[], existing: string[]): string
 export type GroupKind =
   /** Same words; only case/plural/punctuation/filler differ. Safe to merge. */
   | 'spelling'
-  /** Same words in a different order, or a probable typo. Worth a look. */
+  /**
+   * Same words reordered, the same root word ("isolated" / "isolation"), the
+   * same idea with padding ("sense of loss" / "loss"), or a probable typo.
+   * Ticked by default but reviewed one card at a time.
+   */
   | 'similar'
-  /** One value's words all appear inside the others ("grief" ⊂ "grief and guilt"). */
+  /**
+   * Possible matches: one value's key words all appear inside the others
+   * ("grief" ⊂ "grief and guilt"), or they share most of their key words.
+   * Only the hub is ticked.
+   */
   | 'contains'
   /** Suggested by the AI as the same concept. */
   | 'ai';
@@ -243,6 +326,8 @@ export interface VocabGroup {
   /** Members ticked by default. */
   preselected: string[];
   reason?: string;
+  /** AI groups only: a possible match rather than a confident synonym. */
+  tentative?: boolean;
 }
 
 /** The surviving name for a merge: the most-used spelling, ties broken by shorter. */
@@ -252,106 +337,206 @@ export function pickCanonical(members: string[], counts: Map<string, number>): s
   )[0];
 }
 
-export function findDuplicateGroups(entries: VocabEntry[]): VocabGroup[] {
+type LinkKind = 'spelling' | 'reorder' | 'root' | 'filler' | 'typo';
+
+const LINK_REASONS: Record<Exclude<LinkKind, 'spelling'>, string> = {
+  reorder: 'the same words in a different order',
+  root: 'different forms of the same root word',
+  filler: 'the same idea with padding like “sense of” or “imagery”',
+  typo: 'a likely typo',
+};
+
+interface Analysis {
+  values: string[];
+  counts: Map<string, number>;
+  /** Index lists of strongly-linked values (same word / close match), most-used first. */
+  components: number[][];
+  componentOf: number[];
+  /** How each component's members were linked. */
+  linkKinds: Map<number, Set<LinkKind>>;
+  /** Root-word sets with padding words removed, per value. */
+  core: Set<string>[];
+}
+
+const sortedKey = (words: Iterable<string>) => [...new Set(words)].sort().join(' ');
+
+/**
+ * Link values that are, with high confidence, the same label:
+ *  - same word: identical after case/plural/punctuation/filler (also "free
+ *    will" = "freewill");
+ *  - close match: same words reordered, same root words ("isolation" /
+ *    "isolated"), the same once padding like "sense of" is dropped, or a typo.
+ */
+function analyse(entries: VocabEntry[]): Analysis {
   const values = entries.map((e) => e.value);
   const counts = new Map(entries.map((e) => [e.value, e.total]));
   const n = values.length;
-  const exact = values.map(exactKey);
-  const bag = values.map(bagKey);
-  const tokSets = values.map((v) => new Set(tokens(v)));
+  const toks = values.map(tokens);
+  const stems = toks.map((t) => t.map(stem));
+  const core = toks.map((t, i) => {
+    const kept = t.map((w, k) => (FILLER_WORDS.has(w) ? null : stems[i][k])).filter((w): w is string => !!w);
+    return new Set(kept.length > 0 ? kept : stems[i]);
+  });
 
   const parent = values.map((_, i) => i);
   const find = (i: number): number => (parent[i] === i ? i : (parent[i] = find(parent[i])));
-  const union = (a: number, b: number) => { parent[find(a)] = find(b); };
+  const edges: Array<[number, number, LinkKind]> = [];
+  const link = (a: number, b: number, kind: LinkKind) => {
+    edges.push([a, b, kind]);
+    parent[find(a)] = find(b);
+  };
 
-  // Exact-key and bag-key buckets — O(n).
-  const byExact = new Map<string, number[]>();
-  const byBag = new Map<string, number[]>();
-  values.forEach((_, i) => {
-    if (exact[i]) (byExact.get(exact[i]) ?? byExact.set(exact[i], []).get(exact[i])!).push(i);
-    if (bag[i]) (byBag.get(bag[i]) ?? byBag.set(bag[i], []).get(bag[i])!).push(i);
-  });
-  for (const idx of byExact.values()) for (let k = 1; k < idx.length; k++) union(idx[0], idx[k]);
-  // Snapshot which components are pure spelling variants before looser links.
-  const spellingRoots = new Map<number, number>();
-  values.forEach((_, i) => spellingRoots.set(i, find(i)));
+  const bucket = (key: (i: number) => string, kind: LinkKind) => {
+    const map = new Map<string, number>();
+    for (let i = 0; i < n; i++) {
+      const k = key(i);
+      if (!k) continue;
+      const first = map.get(k);
+      if (first === undefined) map.set(k, i);
+      else if (find(first) !== find(i)) link(first, i, kind);
+    }
+  };
+  bucket((i) => toks[i].join(' '), 'spelling');
+  bucket((i) => toks[i].join(''), 'spelling');
+  bucket((i) => sortedKey(toks[i]), 'reorder');
+  bucket((i) => sortedKey(stems[i]), 'root');
+  bucket((i) => sortedKey(core[i]), 'filler');
 
-  for (const idx of byBag.values()) for (let k = 1; k < idx.length; k++) union(idx[0], idx[k]);
-
-  // Typos — pairwise, but only across exact keys of similar length.
+  // Typos — pairwise, pruned to same word count and first letter.
   for (let i = 0; i < n; i++) {
     for (let j = i + 1; j < n; j++) {
+      if (toks[i].length !== toks[j].length || values[i][0]?.toLowerCase() !== values[j][0]?.toLowerCase()) continue;
       if (find(i) === find(j)) continue;
-      const allow = typoAllowance(exact[i], exact[j]);
-      if (allow === 0) continue;
-      if (levenshtein(exact[i], exact[j], allow) <= allow) union(i, j);
+      if (phraseTypo(toks[i], toks[j])) link(i, j, 'typo');
     }
   }
 
-  const components = new Map<number, number[]>();
-  values.forEach((_, i) => {
+  const byRoot = new Map<number, number[]>();
+  for (let i = 0; i < n; i++) {
     const r = find(i);
-    (components.get(r) ?? components.set(r, []).get(r)!).push(i);
-  });
+    (byRoot.get(r) ?? byRoot.set(r, []).get(r)!).push(i);
+  }
+  const components = [...byRoot.values()];
+  const componentOf: number[] = new Array(n);
+  components.forEach((idx, c) => idx.forEach((i) => { componentOf[i] = c; }));
+  const linkKinds = new Map<number, Set<LinkKind>>();
+  for (const [a, , kind] of edges) {
+    const c = componentOf[a];
+    (linkKinds.get(c) ?? linkKinds.set(c, new Set()).get(c)!).add(kind);
+  }
+  return { values, counts, components, componentOf, linkKinds, core };
+}
 
-  const groups: VocabGroup[] = [];
-  for (const idx of components.values()) {
-    if (idx.length < 2) continue;
+export interface VocabCluster {
+  /** The name the cluster would merge into. */
+  canonical: string;
+  /** Every spelling in the cluster, most-used first. */
+  members: string[];
+  total: number;
+}
+
+/**
+ * The vocabulary with obvious variants folded together — one entry per idea
+ * the string matcher can already see. Sent to the AI so it reasons about
+ * ideas rather than spellings, and its answers can be expanded back to every
+ * spelling.
+ */
+export function vocabClusters(entries: VocabEntry[]): VocabCluster[] {
+  const { values, counts, components } = analyse(entries);
+  return components.map((idx) => {
     const members = idx.map((i) => values[i]);
-    const isSpelling = new Set(idx.map((i) => spellingRoots.get(i))).size === 1;
+    return {
+      canonical: pickCanonical(members, counts),
+      members: sortByUse(members, counts),
+      total: members.reduce((s, m) => s + (counts.get(m) ?? 0), 0),
+    };
+  });
+}
+
+export function findDuplicateGroups(entries: VocabEntry[]): VocabGroup[] {
+  const { values, counts, components, componentOf, linkKinds, core } = analyse(entries);
+  const n = values.length;
+  const groups: VocabGroup[] = [];
+
+  components.forEach((idx, c) => {
+    if (idx.length < 2) return;
+    const members = idx.map((i) => values[i]);
+    const kinds = linkKinds.get(c) ?? new Set<LinkKind>();
+    const isSpelling = [...kinds].every((k) => k === 'spelling');
+    const why = [...kinds].filter((k): k is Exclude<LinkKind, 'spelling'> => k !== 'spelling').map((k) => LINK_REASONS[k]);
     groups.push({
-      id: `${isSpelling ? 'spelling' : 'similar'}:${exact[idx[0]]}`,
+      id: `${isSpelling ? 'spelling' : 'similar'}:${exactKey(values[idx[0]])}`,
       kind: isSpelling ? 'spelling' : 'similar',
       members: sortByUse(members, counts),
       canonical: pickCanonical(members, counts),
       preselected: members,
       reason: isSpelling
-        ? 'Same words — only capitalisation, plurals, punctuation or filler words differ.'
-        : 'Same words in a different order, or a likely typo.',
+        ? 'Same words — only capitalisation, plurals, spacing, punctuation or filler words differ.'
+        : `Looks like ${why.join('; or ')}.`,
     });
+  });
+
+  // Possible matches: values sharing their key words with a short "hub"
+  // value. Built as a star around each hub — never chained — so one common
+  // word doesn't sweep half the vocabulary into a single group. Only each
+  // component's canonical spelling acts as a hub, so "Grief"/"grief" yield one
+  // group, not two.
+  //   - contains: every key word of the hub appears in the other value
+  //     ("grief" ⊂ "grief and guilt", "abandonment" ⊂ "fear of being abandoned");
+  //   - overlap: they share at least two key words and most of their words
+  //     ("mother-daughter bond" / "mothers and daughters at war").
+  const rank = new Map(values.map((v, i) => [v, i]));
+  const hubs = components.map((idx) => rank.get(pickCanonical(idx.map((i) => values[i]), counts))!);
+  const loose: Array<{ hub: number; others: number[]; overlapOnly: boolean }> = [];
+  for (const h of hubs) {
+    const hc = core[h];
+    if (hc.size === 0 || hc.size > 3) continue;
+    const others: number[] = [];
+    let anyContains = false;
+    for (let j = 0; j < n; j++) {
+      if (componentOf[j] === componentOf[h]) continue;
+      const jc = core[j];
+      let shared = 0;
+      for (const w of hc) if (jc.has(w)) shared++;
+      if (shared === 0) continue;
+      if (shared === hc.size && jc.size > hc.size && jc.size <= hc.size + 4) {
+        others.push(j);
+        anyContains = true;
+        continue;
+      }
+      const jaccard = shared / (hc.size + jc.size - shared);
+      if (shared < 2 || jaccard < 0.5) continue;
+      // Report each overlapping pair once, from the smaller / more-used side.
+      const jHub = hubs[componentOf[j]];
+      if (hc.size > jc.size || (hc.size === jc.size && h > jHub)) continue;
+      others.push(j);
+    }
+    if (others.length > 0) loose.push({ hub: h, others, overlapOnly: !anyContains });
   }
 
-  // "Contains" groups: a short value (1–2 words) whose words all appear in
-  // longer values. Built as a star around the short value — never chained —
-  // so one common word doesn't sweep half the vocabulary into a single group.
-  // Only the canonical spelling of each component acts as a hub, so
-  // "Grief"/"grief"/"griefs" yield one group, not three.
-  const hubOf = new Map<number, number>();
-  for (const idx of components.values()) {
-    const name = pickCanonical(idx.map((i) => values[i]), counts);
-    hubOf.set(find(idx[0]), idx.find((i) => values[i] === name)!);
-  }
+  // Drop a star that adds nothing over a bigger one.
+  const sets = loose.map((g) => new Set([g.hub, ...g.others]));
   const seen = new Set<string>();
-  for (let i = 0; i < n; i++) {
-    if (hubOf.get(find(i)) !== i) continue;
-    const t = tokSets[i];
-    if (t.size === 0 || t.size > 2) continue;
-    const supers: number[] = [];
-    for (let j = 0; j < n; j++) {
-      if (i === j || find(i) === find(j)) continue;
-      const u = tokSets[j];
-      if (u.size <= t.size || u.size > t.size + 3) continue;
-      let all = true;
-      for (const w of t) if (!u.has(w)) { all = false; break; }
-      if (all) supers.push(j);
-    }
-    if (supers.length === 0) continue;
-    const sig = [i, ...supers].map((k) => find(k)).sort((a, b) => a - b).join(',');
-    if (seen.has(sig)) continue;
+  loose.forEach((g, k) => {
+    const sig = [...sets[k]].sort((a, b) => a - b).join(',');
+    if (seen.has(sig)) return;
     seen.add(sig);
-    const hub = values[i];
-    const others = sortByUse(supers.map((j) => values[j]), counts);
+    const subsumed = sets.some((other, m) => m !== k && other.size > sets[k].size && [...sets[k]].every((x) => other.has(x)));
+    if (subsumed) return;
+    const hub = values[g.hub];
     groups.push({
-      id: `contains:${exact[i]}`,
+      id: `contains:${exactKey(hub)}`,
       kind: 'contains',
-      members: [hub, ...others],
+      members: [hub, ...sortByUse(g.others.map((j) => values[j]), counts)],
       canonical: hub,
       // Nothing beyond the hub is ticked: "power" vs "political power" is a
       // judgement call only the author can make.
       preselected: [hub],
-      reason: `Every word of “${hub}” appears in the others. Tick the ones that really mean the same thing.`,
+      reason: g.overlapOnly
+        ? `These share most of their key words with “${hub}”. Tick the ones that really mean the same thing.`
+        : `The key words of “${hub}” appear in the others. Tick the ones that really mean the same thing.`,
     });
-  }
+  });
 
   const order: Record<GroupKind, number> = { spelling: 0, similar: 1, ai: 2, contains: 3 };
   return groups.sort((a, b) =>

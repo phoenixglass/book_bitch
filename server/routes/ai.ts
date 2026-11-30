@@ -898,9 +898,9 @@ aiRouter.post('/tags', async (req: Request, res: Response) => {
 
 // ── POST /api/ai/consolidate-vocabulary ─────────────────────────────────────
 // Given every distinct theme / motif / tag in the project, propose groups of
-// values that name the same idea so the author can merge them. String
-// matching on the client already catches spelling variants; this is for
-// synonyms ("grief" / "mourning") that only a reader can see.
+// values that name the same idea so the author can merge them. The client
+// folds spelling variants together first and sends one label per cluster;
+// this is for synonyms ("grief" / "mourning") that only a reader can see.
 
 const VOCAB_FIELD_DESCRIPTIONS: Record<string, string> = {
   themes: 'themes — abstract ideas the scenes explore',
@@ -942,18 +942,19 @@ aiRouter.post('/consolidate-vocabulary', async (req: Request, res: Response) => 
     'You are helping a novelist tidy the vocabulary they use to label scenes.',
     modePreamble(mode, allowDrafting),
     `The list in the user message is every distinct value of one field: ${fieldDesc}. Each line is "value (number of scenes/items using it)".`,
-    'Your task: find groups of values that name the SAME idea, so that merging them into one name would lose no distinction the author is likely to care about.',
+    'Obvious spelling variants (capitalisation, plurals, word forms, typos) have already been folded together, so each line is a distinct label.',
+    'Your task: find groups of labels the author might want to merge into one, and say how sure you are.',
     'Rules:',
-    '- Group synonyms and near-synonyms ("grief", "mourning", "bereavement"), narrower phrasings that add nothing ("feelings of guilt" → "guilt"), and wordy variants of the same label.',
-    '- Do NOT group ideas that are merely related or often co-occur ("grief" and "love", "power" and "control", "surveillance" and "paranoia"). When in doubt, leave them apart — a missed merge is cheap, a wrong merge destroys information.',
-    '- Do NOT group values that differ only by capitalisation, plurals or punctuation — the app already handles those.',
-    '- Every member must be copied EXACTLY as it appears in the list. A value may appear in at most one group.',
+    '- confidence "same": the labels name the SAME idea, so merging loses no distinction the author is likely to care about — synonyms and near-synonyms ("grief", "mourning", "bereavement"), narrower phrasings that add nothing ("the burden of guilt" → "guilt"), and wordy variants of the same label.',
+    '- confidence "possible": the labels overlap heavily and many authors would file them under one name, but a careful author might keep them apart — e.g. a label and a near-subset of it ("loss" / "grief"), or two phrasings of a closely related idea ("control" / "manipulation"). Use this tier generously: the author reviews every group and nothing is merged without them.',
+    '- Do NOT group ideas that merely co-occur or are thematically adjacent ("grief" and "love", "surveillance" and "paranoia", "war" and "trauma"). Those are not merge candidates at any confidence.',
+    '- Every member must be copied EXACTLY as it appears in the list. A label may appear in at most one group. Put the strongest matches in "same" groups and keep "possible" groups small and tight (2–5 members).',
     '- canonical: the name the group should keep. Prefer the clearest, most-used existing member; only propose a new name if every member is clumsy, and keep it to 1–3 words.',
-    '- reason: one short sentence on why these are the same idea.',
+    '- reason: one short sentence on why these belong together (for "possible", also what distinction merging would lose).',
     storyContext ? 'A Story Brief is included in the user message — use it to judge which distinctions matter in this particular book.' : '',
     '',
     'Return ONLY valid JSON in this exact structure:',
-    JSON.stringify({ groups: [{ canonical: 'name to keep', members: ['value', 'value'], reason: 'why' }] }),
+    JSON.stringify({ groups: [{ canonical: 'name to keep', members: ['value', 'value'], confidence: 'same', reason: 'why' }] }),
   ].filter(Boolean).join('\n');
 
   const userPrompt = [
@@ -964,8 +965,8 @@ aiRouter.post('/consolidate-vocabulary', async (req: Request, res: Response) => 
   ].join('\n');
 
   try {
-    const raw = await callAI(config, systemPrompt, userPrompt, 4096);
-    const parsed = extractJSON(raw) as { groups?: Array<{ canonical?: unknown; members?: unknown; reason?: unknown }> };
+    const raw = await callAI(config, systemPrompt, userPrompt, 8192);
+    const parsed = extractJSON(raw) as { groups?: Array<{ canonical?: unknown; members?: unknown; reason?: unknown; confidence?: unknown }> };
     if (!parsed || !Array.isArray(parsed.groups)) {
       res.status(502).json({ error: 'AI returned an unexpected format. Try again.' });
       return;
@@ -980,7 +981,8 @@ aiRouter.post('/consolidate-vocabulary', async (req: Request, res: Response) => 
       if (unique.length < 2) return [];
       unique.forEach((m) => used.add(m));
       const canonical = typeof g.canonical === 'string' && g.canonical.trim() ? g.canonical.trim() : unique[0];
-      return [{ canonical, members: unique, reason: typeof g.reason === 'string' ? g.reason : '' }];
+      const confidence = g.confidence === 'possible' ? 'possible' : 'same';
+      return [{ canonical, members: unique, confidence, reason: typeof g.reason === 'string' ? g.reason : '' }];
     });
     res.json({ groups });
   } catch (err) {
