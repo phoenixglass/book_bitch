@@ -9,6 +9,7 @@ import {
   findFieldOverlaps,
   pickCanonical,
   tagsInUse,
+  vocabClusters,
   type FieldOverlap,
   type VocabEntry,
   type VocabField,
@@ -48,7 +49,7 @@ function saveDismissed(ids: Set<string>) {
 
 const KIND_BADGE: Record<VocabGroup['kind'], { label: string; cls: string }> = {
   spelling: { label: 'Same word', cls: 'bg-green-900/50 text-green-300' },
-  similar: { label: 'Reordered / typo', cls: 'bg-yellow-900/50 text-yellow-300' },
+  similar: { label: 'Close match', cls: 'bg-yellow-900/50 text-yellow-300' },
   ai: { label: 'AI: same idea', cls: 'bg-purple-900/50 text-purple-300' },
   contains: { label: 'Overlapping words', cls: 'bg-blue-900/50 text-blue-300' },
 };
@@ -69,7 +70,7 @@ function GroupCard({
 }) {
   const [checked, setChecked] = useState<Set<string>>(() => new Set(group.preselected));
   const [into, setInto] = useState(group.canonical);
-  const badge = KIND_BADGE[group.kind];
+  const badge = group.tentative ? { label: 'AI: possible match', cls: 'bg-purple-900/30 text-purple-300/80' } : KIND_BADGE[group.kind];
   const ticked = group.members.filter((m) => checked.has(m));
   const target = into.trim();
   const willChange = ticked.filter((m) => m !== target);
@@ -166,8 +167,18 @@ function FieldPanel({
     const ai = aiGroups
       .map((g) => ({ ...g, members: g.members.filter((m) => existing.has(m)) }))
       .filter((g) => g.members.length >= 2)
-      .map((g) => ({ ...g, preselected: g.members }));
-    return [...auto, ...ai].filter((g) => !dismissed.has(`${field}:${g.id}:${[...g.members].sort().join('|')}`));
+      .map((g) => ({
+        ...g,
+        preselected: g.tentative ? g.members.filter((m) => g.preselected.includes(m)) : g.members,
+      }));
+    // Confident groups first, then the AI's, then the possible matches.
+    const ordered = [
+      ...auto.filter((g) => g.kind !== 'contains'),
+      ...ai.filter((g) => !g.tentative),
+      ...ai.filter((g) => g.tentative),
+      ...auto.filter((g) => g.kind === 'contains'),
+    ];
+    return ordered.filter((g) => !dismissed.has(`${field}:${g.id}:${[...g.members].sort().join('|')}`));
   }, [entries, aiGroups, existing, dismissed, field]);
 
   const spellingGroups = groups.filter((g) => g.kind === 'spelling');
@@ -241,30 +252,48 @@ function FieldPanel({
     setAiError('');
     try {
       const brief = storyBrief?.content;
+      // Send one label per cluster of obvious variants, then expand the AI's
+      // answer back to every spelling so a merge catches them all.
+      const clusters = vocabClusters(entries);
+      const spellings = new Map(clusters.map((c) => [c.canonical, c.members]));
       const res = await fetch('/api/ai/consolidate-vocabulary', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           field,
-          values: entries.map((e) => ({ value: e.value, count: e.total })),
+          values: clusters.map((c) => ({ value: c.canonical, count: c.total })),
           mode: aiSettings.mode,
           allowDrafting: aiSettings.allowDrafting,
           storyContext: brief && brief.length > 50_000 ? brief.slice(0, 50_000) : brief,
         }),
       });
-      const data = await res.json().catch(() => ({})) as { groups?: Array<{ canonical: string; members: string[]; reason: string }>; error?: string };
+      const data = await res.json().catch(() => ({})) as {
+        groups?: Array<{ canonical: string; members: string[]; reason: string; confidence?: 'same' | 'possible' }>;
+        error?: string;
+      };
       if (!res.ok) throw new Error(data.error ?? `Server returned ${res.status}`);
-      const found = (data.groups ?? []).map((g, i) => ({
-        id: `ai:${i}:${g.canonical}`,
-        kind: 'ai' as const,
-        members: [...g.members].sort((a, b) => (counts.get(b) ?? 0) - (counts.get(a) ?? 0)),
-        canonical: g.canonical,
-        preselected: g.members,
-        reason: g.reason,
-      }));
+      const found = (data.groups ?? []).map((g, i) => {
+        const tentative = g.confidence === 'possible';
+        const members = [...new Set(g.members.flatMap((m) => spellings.get(m) ?? [m]))]
+          .sort((a, b) => (counts.get(b) ?? 0) - (counts.get(a) ?? 0));
+        // A possible match ticks only the name being kept (and its variants).
+        const keep = spellings.get(g.canonical) ?? [g.canonical];
+        return {
+          id: `ai:${i}:${g.canonical}`,
+          kind: 'ai' as const,
+          members,
+          canonical: g.canonical,
+          preselected: tentative ? members.filter((m) => keep.includes(m)) : members,
+          reason: g.reason,
+          tentative,
+        };
+      });
       setAiGroups(found);
       setAiState('done');
-      onStatus(found.length > 0 ? `AI suggested ${plural(found.length, 'group')} of synonyms.` : 'AI found no synonyms worth merging.');
+      const sure = found.filter((g) => !g.tentative).length;
+      onStatus(found.length > 0
+        ? `AI suggested ${plural(sure, 'group')} of synonyms and ${found.length - sure} possible ${found.length - sure === 1 ? 'match' : 'matches'}.`
+        : 'AI found no synonyms worth merging.');
     } catch (err) {
       setAiError(err instanceof Error ? err.message : String(err));
       setAiState('error');
