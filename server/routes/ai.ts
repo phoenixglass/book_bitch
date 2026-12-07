@@ -908,6 +908,43 @@ const VOCAB_FIELD_DESCRIPTIONS: Record<string, string> = {
   tags: 'tags — organisational labels',
 };
 
+/**
+ * Pull every complete object out of a `"groups": [ … ]` array whose JSON was
+ * cut off (or broken) partway through. String-aware, so braces inside a
+ * reason don't confuse it. Objects that don't parse on their own are skipped.
+ */
+export function salvageGroups(raw: string): unknown[] {
+  const key = raw.indexOf('"groups"');
+  const open = key === -1 ? -1 : raw.indexOf('[', key);
+  if (open === -1) return [];
+  const out: unknown[] = [];
+  let depth = 0;
+  let start = -1;
+  let inString = false;
+  let escaped = false;
+  for (let i = open + 1; i < raw.length; i++) {
+    const ch = raw[i];
+    if (inString) {
+      if (escaped) escaped = false;
+      else if (ch === '\\') escaped = true;
+      else if (ch === '"') inString = false;
+      continue;
+    }
+    if (ch === '"') inString = true;
+    else if (ch === '{') {
+      if (depth === 0) start = i;
+      depth++;
+    } else if (ch === '}' && depth > 0) {
+      depth--;
+      if (depth === 0 && start !== -1) {
+        try { out.push(JSON.parse(raw.slice(start, i + 1))); } catch { /* skip a broken group */ }
+        start = -1;
+      }
+    } else if (ch === ']' && depth === 0) break;
+  }
+  return out;
+}
+
 aiRouter.post('/consolidate-vocabulary', async (req: Request, res: Response) => {
   const config = getAIConfig();
   if (!config) {
@@ -950,7 +987,8 @@ aiRouter.post('/consolidate-vocabulary', async (req: Request, res: Response) => 
     '- Do NOT group ideas that merely co-occur or are thematically adjacent ("grief" and "love", "surveillance" and "paranoia", "war" and "trauma"). Those are not merge candidates at any confidence.',
     '- Every member must be copied EXACTLY as it appears in the list. A label may appear in at most one group. Put the strongest matches in "same" groups and keep "possible" groups small and tight (2–5 members).',
     '- canonical: the name the group should keep. Prefer the clearest, most-used existing member; only propose a new name if every member is clumsy, and keep it to 1–3 words.',
-    '- reason: one short sentence on why these belong together (for "possible", also what distinction merging would lose).',
+    '- reason: at most 15 words on why these belong together (for "possible", also what distinction merging would lose).',
+    '- Return at most 60 groups, strongest first. Keep the output compact: no commentary before or after the JSON.',
     storyContext ? 'A Story Brief is included in the user message — use it to judge which distinctions matter in this particular book.' : '',
     '',
     'Return ONLY valid JSON in this exact structure:',
@@ -966,9 +1004,24 @@ aiRouter.post('/consolidate-vocabulary', async (req: Request, res: Response) => 
 
   try {
     const raw = await callAI(config, systemPrompt, userPrompt, 8192);
-    const parsed = extractJSON(raw) as { groups?: Array<{ canonical?: unknown; members?: unknown; reason?: unknown; confidence?: unknown }> };
+    type RawGroup = { canonical?: unknown; members?: unknown; reason?: unknown; confidence?: unknown };
+    let parsed: { groups?: RawGroup[] } | null = null;
+    let partial = false;
+    try {
+      parsed = extractJSON(raw) as { groups?: RawGroup[] };
+    } catch {
+      // Usually a long vocabulary whose answer ran past the output limit and
+      // was cut off mid-JSON. Keep every group that did arrive whole.
+      const salvaged = salvageGroups(raw);
+      if (salvaged.length > 0) {
+        parsed = { groups: salvaged as RawGroup[] };
+        partial = true;
+      } else {
+        console.warn('[consolidate-vocabulary] unparseable AI response:', raw.slice(0, 500), '…', raw.slice(-300));
+      }
+    }
     if (!parsed || !Array.isArray(parsed.groups)) {
-      res.status(502).json({ error: 'AI returned an unexpected format. Try again.' });
+      res.status(502).json({ error: 'AI returned something that was not usable JSON. Try again.' });
       return;
     }
     // Only keep members that really exist, and never let a value sit in two groups.
@@ -984,7 +1037,7 @@ aiRouter.post('/consolidate-vocabulary', async (req: Request, res: Response) => 
       const confidence = g.confidence === 'possible' ? 'possible' : 'same';
       return [{ canonical, members: unique, confidence, reason: typeof g.reason === 'string' ? g.reason : '' }];
     });
-    res.json({ groups });
+    res.json({ groups, partial });
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
     res.status(502).json({ error: `AI call failed: ${msg}` });

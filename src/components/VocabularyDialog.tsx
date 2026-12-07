@@ -270,6 +270,7 @@ function FieldPanel({
       const data = await res.json().catch(() => ({})) as {
         groups?: Array<{ canonical: string; members: string[]; reason: string; confidence?: 'same' | 'possible' }>;
         error?: string;
+        partial?: boolean;
       };
       if (!res.ok) throw new Error(data.error ?? `Server returned ${res.status}`);
       const found = (data.groups ?? []).map((g, i) => {
@@ -291,9 +292,10 @@ function FieldPanel({
       setAiGroups(found);
       setAiState('done');
       const sure = found.filter((g) => !g.tentative).length;
-      onStatus(found.length > 0
+      onStatus((found.length > 0
         ? `AI suggested ${plural(sure, 'group')} of synonyms and ${found.length - sure} possible ${found.length - sure === 1 ? 'match' : 'matches'}.`
-        : 'AI found no synonyms worth merging.');
+        : 'AI found no synonyms worth merging.')
+        + (data.partial ? ' (The AI’s answer was cut off, so this is only part of it — merge these and run it again for more.)' : ''));
     } catch (err) {
       setAiError(err instanceof Error ? err.message : String(err));
       setAiState('error');
